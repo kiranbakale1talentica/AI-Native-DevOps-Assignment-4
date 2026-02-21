@@ -1,0 +1,203 @@
+# Kong OSS — DB-less (declarative) mode
+# Optimised for Minikube local development
+
+image:
+  repository: kong
+  tag: "3.6"
+  pullPolicy: IfNotPresent
+
+# ── DB-less mode ──────────────────────────────────────────
+env:
+  database: "off"
+  log_level: info
+  anonymous_reports: "off"
+  # Register bundled plugins + Phase 12 Lua logger + Phase 13 CrowdSec bouncer
+  plugins: "bundled,request-enricher,crowdsec-bouncer"
+
+# ── Custom Lua plugin ConfigMap mounts (Phase 12) ───────────────────────
+# The chart mounts each ConfigMap at /opt/kong/plugins/<pluginName>/
+# and sets KONG_LUA_PACKAGE_PATH automatically.
+plugins:
+  configMaps:
+    - name: kong-plugin-request-enricher
+      pluginName: request-enricher
+    - name: kong-plugin-crowdsec-bouncer
+      pluginName: crowdsec-bouncer
+# ── Declarative config ────────────────────────────────────────────────────
+# The chart auto-creates a ConfigMap and sets KONG_DECLARATIVE_CONFIG.
+# Routes are deliberately separate so plugins can be scoped per-route.
+dblessConfig:
+  config: |
+    _format_version: "3.0"
+    _transform: true
+
+    services:
+      - name: user-service
+        url: http://user-service-user-service.user-service.svc.cluster.local:8080
+        connect_timeout: 10000
+        read_timeout: 30000
+        write_timeout: 30000
+        routes:
+          # ── Public routes (no auth plugin) ──────────────────────────────
+          - name: user-service-login
+            paths:
+              - /login
+            methods:
+              - POST
+            strip_path: false
+
+          - name: user-service-health
+            paths:
+              - /health
+            methods:
+              - GET
+            strip_path: false
+
+          # /verify is public AND used as auth-bypass example (Phase 9)
+          - name: user-service-verify
+            paths:
+              - /verify
+            methods:
+              - GET
+            strip_path: false
+
+          # ── Protected route — JWT plugin scoped to this route only ────
+          - name: user-service-users
+            paths:
+              - /users
+            methods:
+              - GET
+            strip_path: false
+
+    # ── Consumers ──────────────────────────────────────────────────────────
+    # One consumer represents the platform's token issuer.
+    # The credential key MUST match the iss claim in the JWT.
+    consumers:
+      - username: platform-user
+        jwt_secrets:
+          - key: kong-platform          # matches JWT_ISSUER in user-service
+            secret: super-secret-jwt-key-change-in-prod  # matches JWT_SECRET
+            algorithm: HS256
+
+    # ── Plugins ────────────────────────────────────────────────────────────
+    plugins:
+      # Phase 8 — JWT auth on /users route only
+      # /health, /login, /verify have NO jwt plugin → auth bypass (Phase 9)
+      - name: jwt
+        route: user-service-users
+        config:
+          claims_to_verify:
+            - exp
+          key_claim_name: iss
+          secret_is_base64: false
+
+      # Phase 10 — IP-based rate limiting (global, all routes)
+      # 10 requests per minute per client IP. policy:local is correct
+      # for single-node Minikube (no Redis required).
+      - name: rate-limiting
+        config:
+          minute: 10
+          policy: local
+          limit_by: ip
+          error_code: 429
+          error_message: "Rate limit exceeded — max 10 req/min per IP"
+
+      # Phase 11 — IP whitelisting via CIDR ranges (global)
+      # Allows loopback, cluster pod CIDR, Minikube network, Docker bridges.
+      # Any IP outside these ranges is rejected with HTTP 403.
+      - name: ip-restriction
+        config:
+          allow:
+            - 127.0.0.0/8     # loopback (kubectl port-forward)
+            - 10.0.0.0/8      # Kubernetes pod CIDR
+            - 192.168.0.0/16  # Minikube Docker network
+            - 172.16.0.0/12   # Docker default bridge range
+
+      # Phase 12 — Custom Lua plugin (global — all routes)
+      # Adds structured request logging + custom response headers.
+      - name: request-enricher
+
+      # Phase 13 — CrowdSec DDoS bouncer (global — all routes)
+      # Queries CrowdSec LAPI decisions API before forwarding any request.
+      # Banned IPs receive HTTP 403. Clean IPs are cached for 30s.
+      # Fails open if CrowdSec LAPI is unavailable (high availability first).
+      - name: crowdsec-bouncer
+        config:
+          crowdsec_url: "http://crowdsec-service.ddos-protection.svc.cluster.local:8080"
+          api_key: "VhP10AjlE0sdOma8V+z2K9D25pbH2t1akcXV/D2vnqo"
+          cache_ttl: 30
+          timeout_ms: 500
+
+# ── Ingress controller — disabled (we manage config declaratively) ──
+ingressController:
+  enabled: false
+
+# ── Proxy service (NodePort for Minikube) ─────────────────
+proxy:
+  enabled: true
+  type: NodePort
+  http:
+    enabled: true
+    servicePort: 80
+    containerPort: 8000
+    nodePort: 32080
+  tls:
+    enabled: false   # TLS not required for local dev
+
+# ── Admin API (ClusterIP — accessed via kubectl port-forward) ──
+admin:
+  enabled: true
+  type: ClusterIP
+  http:
+    enabled: true
+    servicePort: 8001
+    containerPort: 8001
+  tls:
+    enabled: false
+
+# ── Status endpoint (liveness/readiness probes) ───────────
+status:
+  enabled: true
+  http:
+    enabled: true
+    containerPort: 8100
+
+# ── Resource limits (conservative for Minikube) ───────────
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# ── Replica count ─────────────────────────────────────────
+replicaCount: 1
+
+# ── Pod readiness/liveness probes ─────────────────────────
+readinessProbe:
+  httpGet:
+    path: /status
+    port: 8100
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+livenessProbe:
+  httpGet:
+    path: /status
+    port: 8100
+  initialDelaySeconds: 30
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+# ── Service account ───────────────────────────────────────
+serviceAccount:
+  create: true
+
+# ── Pod security context ──────────────────────────────────
+securityContext:
+  runAsNonRoot: false
+  runAsUser: 0

@@ -1,0 +1,48 @@
+# Default values for user-service Helm chart.
+# Override per environment.
+
+replicaCount: 1
+
+image:
+  repository: user-service
+  tag: "1.0.0"
+  # Never pull — image is pre-loaded into Minikube
+  pullPolicy: Never
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# JWT configuration — secret value injected via Kubernetes Secret
+jwt:
+  secretName: user-service-jwt-secret
+  secretKey: JWT_SECRET
+  algorithm: HS256
+  expireMinutes: "60"
+  # Must match Kong JWT consumer credential key (iss claim in token)
+  issuer: "kong-platform"
+
+# SQLite DB path inside the container
+sqlite:
+  dbPath: /app/sqlite.db
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi
+
+# Readiness/liveness probes against /health
+probes:
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
